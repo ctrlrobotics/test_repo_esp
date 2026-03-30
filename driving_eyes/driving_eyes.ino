@@ -197,14 +197,14 @@ static void handleCmd(const char *cmd) {
     String c(cmd); c.trim(); c.toUpperCase();
     int sel = -1;
 
-    if      (c == "L") sel = 0;
-    else if (c == "R") sel = 1;
-    else if (c == "I") sel = 2;
-    else if (c == "O") sel = 3;
-    else if (c == "C") sel = 4;
-    else if (c == "E") sel = 5;
-    else if (c == "B") sel = 6;
-    else if (c == "F") sel = 7;
+    if      (c == "L" || c == "TURN_LEFT") sel = 0;
+    else if (c == "R" || c == "TURN_RIGHT") sel = 1;
+    else if (c == "I" || c == "IDLE") sel = 2;
+    else if (c == "O" || c == "DOOR_OPEN") sel = 3;
+    else if (c == "C" || c == "DOOR_CLOSE") sel = 4;
+    else if (c == "E" || c == "EMERGENCY_STOP") sel = 5;
+    else if (c == "B" || c == "CHARGING") sel = 6;
+    else if (c == "F" || c == "CHARGING_FULL") sel = 7;
     else if (c == "S") {
         cur_anim = -1;
         Serial.println(">> Stopped");

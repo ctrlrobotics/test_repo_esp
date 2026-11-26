@@ -64,11 +64,7 @@ static int cur_anim  = -1;
 static int cur_frame =  0;
 static JPEGDEC jpeg;
 
-static uint16_t *jpeg_temp = NULL;
 static uint16_t *frame_buf = NULL;
-
-static lv_img_dsc_t frame_dsc;
-static lv_obj_t *frame_img = NULL;
 
 static unsigned long last_frame_ms = 0;
 
@@ -96,34 +92,29 @@ static void my_touchpad_read(lv_indev_drv_t *drv, lv_indev_data_t *data) {
     }
 }
 
+// Decode JPEG block directly into frame_buf with 90° rotation in one pass.
+// JPEG is 480x320 (landscape); display is 320x480 (portrait).
+// Rotation: src(sx, sy) -> dst_col = (JPEG_H-1-sy), dst_row = sx
+// => frame_buf[sx * DISP_W + (JPEG_H-1-sy)]
 static int onJpegDraw(JPEGDRAW *pDraw) {
-    uint16_t *src = pDraw->pPixels;
-    int sw = pDraw->iWidth;
-    int sh = pDraw->iHeight;
+    const uint16_t *src = pDraw->pPixels;
+    int sw  = pDraw->iWidth;
+    int sh  = pDraw->iHeight;
     int sx0 = pDraw->x;
     int sy0 = pDraw->y;
 
     for (int sy = 0; sy < sh; sy++) {
         int srcY = sy0 + sy;
         if (srcY >= JPEG_H) break;
-        const uint16_t *srcRow = &src[sy * sw];
+        int dx = (JPEG_H - 1) - srcY;          // destination column in frame_buf
+        const uint16_t *row = &src[sy * sw];
         for (int sx = 0; sx < sw; sx++) {
             int srcX = sx0 + sx;
             if (srcX >= JPEG_W) break;
-            jpeg_temp[srcY * JPEG_W + srcX] = srcRow[sx];
+            frame_buf[srcX * DISP_W + dx] = row[sx];
         }
     }
     return 1;
-}
-
-static void rotateFrame() {
-    for (int sy = 0; sy < JPEG_H; sy++) {
-        int dx = (JPEG_H - 1) - sy;
-        const uint16_t *srcRow = &jpeg_temp[sy * JPEG_W];
-        for (int sx = 0; sx < JPEG_W; sx++) {
-            frame_buf[sx * DISP_W + dx] = srcRow[sx];
-        }
-    }
 }
 
 static bool loadMjpeg(MjpegAnim *a) {
@@ -186,11 +177,20 @@ static void showFrame(MjpegAnim *a, int idx) {
         jpeg.close();
     }
 
-    rotateFrame();
+    gfx->draw16bitRGBBitmap(0, 0, frame_buf, DISP_W, DISP_H);
+}
 
-    if (frame_img) {
-        lv_obj_invalidate(frame_img);
-    }
+static void freeAnim(MjpegAnim *a) {
+    if (!a->loaded) return;
+    heap_caps_free(a->data);
+    free(a->frame_off);
+    free(a->frame_len);
+    a->data = NULL;
+    a->frame_off = NULL;
+    a->frame_len = NULL;
+    a->data_size = 0;
+    a->num_frames = 0;
+    a->loaded = false;
 }
 
 static void handleCmd(const char *cmd) {
@@ -214,10 +214,28 @@ static void handleCmd(const char *cmd) {
         return;
     }
 
-    if (sel >= 0 && sel < MAX_ANIMS && anims[sel].loaded) {
-        cur_anim = sel; cur_frame = 0;
-        Serial.printf(">> %s (%d frames)\n", anims[sel].name, anims[sel].num_frames);
+    if (sel < 0 || sel >= MAX_ANIMS) return;
+
+    // Already playing this animation
+    if (sel == cur_anim) return;
+
+    // Free the current animation (but keep IDLE resident if it's the fallback)
+    if (cur_anim >= 0 && cur_anim != sel) {
+        freeAnim(&anims[cur_anim]);
     }
+
+    // Load the requested animation if not already in RAM
+    if (!anims[sel].loaded) {
+        Serial.printf(">> Loading %s...\n", anims[sel].name);
+        if (!loadMjpeg(&anims[sel])) {
+            Serial.printf(">> FAIL: could not load %s\n", anims[sel].name);
+            return;
+        }
+    }
+
+    cur_anim = sel;
+    cur_frame = 0;
+    Serial.printf(">> %s (%d frames)\n", anims[sel].name, anims[sel].num_frames);
 }
 
 void setup() {
@@ -258,26 +276,21 @@ void setup() {
 
     lv_init();
 
-    uint32_t bufPixels = screenWidth * screenHeight;
-    lv_color_t *buf1 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t),
-                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    lv_color_t *buf2 = (lv_color_t *)heap_caps_malloc(bufPixels * sizeof(lv_color_t),
-                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-
-    if (!buf1 || !buf2) {
+    // Small LVGL buffer — only needed to keep touch input working, not for frame rendering
+    lv_color_t *lvgl_buf = (lv_color_t *)heap_caps_malloc(screenWidth * 10 * sizeof(lv_color_t),
+                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!lvgl_buf) {
         Serial.println("FATAL: LVGL buffer alloc failed");
         while (1) delay(1000);
     }
-    Serial.printf("  LVGL buf: %u pixels\n", bufPixels);
 
-    lv_disp_draw_buf_init(&draw_buf, buf1, buf2, bufPixels);
+    lv_disp_draw_buf_init(&draw_buf, lvgl_buf, NULL, screenWidth * 10);
 
     lv_disp_drv_init(&disp_drv);
-    disp_drv.hor_res      = screenWidth;
-    disp_drv.ver_res      = screenHeight;
-    disp_drv.flush_cb     = my_disp_flush;
-    disp_drv.draw_buf     = &draw_buf;
-    disp_drv.full_refresh  = 1;
+    disp_drv.hor_res  = screenWidth;
+    disp_drv.ver_res  = screenHeight;
+    disp_drv.flush_cb = my_disp_flush;
+    disp_drv.draw_buf = &draw_buf;
     lv_disp_drv_register(&disp_drv);
 
     lv_indev_drv_init(&indev_drv);
@@ -285,27 +298,14 @@ void setup() {
     indev_drv.read_cb = my_touchpad_read;
     lv_indev_drv_register(&indev_drv);
 
-    jpeg_temp = (uint16_t *)heap_caps_malloc(JPEG_W * JPEG_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     frame_buf = (uint16_t *)heap_caps_malloc(DISP_W * DISP_H * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!jpeg_temp || !frame_buf) {
+    if (!frame_buf) {
         Serial.println("FATAL: frame buffer alloc failed");
         while (1) delay(1000);
     }
-    memset(jpeg_temp, 0, JPEG_W * JPEG_H * 2);
     memset(frame_buf, 0, DISP_W * DISP_H * 2);
 
-    frame_dsc.header.always_zero = 0;
-    frame_dsc.header.w           = DISP_W;
-    frame_dsc.header.h           = DISP_H;
-    frame_dsc.header.cf          = LV_IMG_CF_TRUE_COLOR;
-    frame_dsc.data_size          = DISP_W * DISP_H * 2;
-    frame_dsc.data               = (const uint8_t *)frame_buf;
-
-    lv_obj_t *scr = lv_scr_act();
-    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
-    frame_img = lv_img_create(scr);
-    lv_img_set_src(frame_img, &frame_dsc);
-    lv_obj_set_pos(frame_img, 0, 0);
+    // Frames are drawn directly via gfx, bypassing LVGL rendering entirely
 
     if (!SPIFFS.begin(true)) {
         Serial.println("FATAL: SPIFFS mount failed");
@@ -313,11 +313,9 @@ void setup() {
     }
     Serial.printf("  SPIFFS total=%u  used=%u\n", SPIFFS.totalBytes(), SPIFFS.usedBytes());
 
-    int loaded = 0;
-    for (int i = 0; i < MAX_ANIMS; i++) {
-        if (loadMjpeg(&anims[i])) loaded++;
-    }
-    Serial.printf("  %d/%d animations loaded\n", loaded, MAX_ANIMS);
+    // Only pre-load IDLE; all others are loaded on-demand to conserve PSRAM
+    loadMjpeg(&anims[2]);
+    Serial.printf("  Pre-loaded IDLE (%d frames)\n", anims[2].num_frames);
     Serial.printf("  Free PSRAM: %.2f MB\n",
                   heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1048576.0f);
 

@@ -37,7 +37,7 @@ while time.time() - start < 15:
 
 # Send 'L' for TURN_LEFT
 print("\n=== Sending 'L' (TURN_LEFT) ===")
-ser.write(b'EMERGENCY_STOP\n')
+ser.write(b'E\n')
 time.sleep(0.5)
 
 # Read response
